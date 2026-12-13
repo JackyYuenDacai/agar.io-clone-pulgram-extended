@@ -1,9 +1,8 @@
 import cfg from '../../config.js';
 
-// Add const, let, or var before each function declaration
 const validNick = function (nickname) {
-    var regex = /^\w*$/;
-    return regex.exec(nickname) !== null;
+    return typeof nickname === 'string' && nickname.length <= 25 &&
+        (nickname === '' || /^[\p{L}\p{N}_]+(?: [\p{L}\p{N}_]+)*$/u.test(nickname));
 };
 
 // determine mass from radius of circle
@@ -37,7 +36,7 @@ const randomPosition = function (radius) {
 };
 
 const uniformPosition = function (points, radius) {
-    var bestCandidate, maxDistance = 0;
+    var bestCandidate, maxDistance = -Infinity;
     var numberOfCandidates = 10;
 
     if (points.length === 0) {
@@ -60,8 +59,6 @@ const uniformPosition = function (points, radius) {
         if (minDistance > maxDistance) {
             bestCandidate = candidate;
             maxDistance = minDistance;
-        } else {
-            return randomPosition(radius);
         }
     }
 

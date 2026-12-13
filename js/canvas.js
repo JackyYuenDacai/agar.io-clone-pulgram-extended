@@ -1,154 +1,78 @@
-import global from './global.js';
-
-class Canvas {
-    constructor(params) {
-        this.directionLock = false;
-        this.target = global.target;
-        this.reenviar = true;
-        this.socket = global.socket;
-        this.directions = [];
-        var self = this;
-
-        this.cv = document.getElementById('cvs');
-        this.cv.width = global.screen.width;
-        this.cv.height = global.screen.height;
-        this.cv.addEventListener('mousemove', this.gameInput, false);
-        this.cv.addEventListener('mouseout', this.outOfBounds, false);
-        this.cv.addEventListener('keypress', this.keyInput, false);
-        this.cv.addEventListener('keyup', function(event) {
-            self.reenviar = true;
-            self.directionUp(event);
-        }, false);
-        this.cv.addEventListener('keydown', this.directionDown, false);
-        this.cv.addEventListener('touchstart', this.touchInput, false);
-        this.cv.addEventListener('touchmove', this.touchInput, false);
-        this.cv.parent = self;
-        global.canvas = this;
-    }
-
-    // Function called when a key is pressed, will change direction if arrow key.
-    directionDown(event) {
-    	var key = event.which || event.keyCode;
-        var self = this.parent; // have to do this so we are not using the cv object
-    	if (self.directional(key)) {
-    		self.directionLock = true;
-    		if (self.newDirection(key, self.directions, true)) {
-    			self.updateTarget(self.directions);
-    			self.socket.emit('0', self.target);
-    		}
-    	}
-    }
-
-    // Function called when a key is lifted, will change direction if arrow key.
-    directionUp(event) {
-    	var key = event.which || event.keyCode;
-    	if (this.directional(key)) { // this == the actual class
-    		if (this.newDirection(key, this.directions, false)) {
-    			this.updateTarget(this.directions);
-    			if (this.directions.length === 0) this.directionLock = false;
-    			this.socket.emit('0', this.target);
-    		}
-    	}
-    }
-
-    // Updates the direction array including information about the new direction.
-    newDirection(direction, list, isAddition) {
-    	var result = false;
-    	var found = false;
-    	for (var i = 0, len = list.length; i < len; i++) {
-    		if (list[i] == direction) {
-    			found = true;
-    			if (!isAddition) {
-    				result = true;
-    				// Removes the direction.
-    				list.splice(i, 1);
-    			}
-    			break;
-    		}
-    	}
-    	// Adds the direction.
-    	if (isAddition && found === false) {
-    		result = true;
-    		list.push(direction);
-    	}
-
-    	return result;
-    }
-
-    // Updates the target according to the directions in the directions array.
-    updateTarget(list) {
-    	this.target = { x : 0, y: 0 };
-    	var directionHorizontal = 0;
-    	var directionVertical = 0;
-    	for (var i = 0, len = list.length; i < len; i++) {
-    		if (directionHorizontal === 0) {
-    			if (list[i] == global.KEY_LEFT) directionHorizontal -= Number.MAX_VALUE;
-    			else if (list[i] == global.KEY_RIGHT) directionHorizontal += Number.MAX_VALUE;
-    		}
-    		if (directionVertical === 0) {
-    			if (list[i] == global.KEY_UP) directionVertical -= Number.MAX_VALUE;
-    			else if (list[i] == global.KEY_DOWN) directionVertical += Number.MAX_VALUE;
-    		}
-    	}
-    	this.target.x += directionHorizontal;
-    	this.target.y += directionVertical;
-        global.target = this.target;
-    }
-
-    directional(key) {
-    	return this.horizontal(key) || this.vertical(key);
-    }
-
-    horizontal(key) {
-    	return key == global.KEY_LEFT || key == global.KEY_RIGHT;
-    }
-
-    vertical(key) {
-    	return key == global.KEY_DOWN || key == global.KEY_UP;
-    }
-
-    // Register when the mouse goes off the canvas.
-    outOfBounds() {
-        if (!global.continuity) {
-            this.parent.target = { x : 0, y: 0 };
-            global.target = this.parent.target;
+// Use CSS coordinates for steering, independent of the canvas pixel ratio.
+export default class Controls {
+    constructor(canvas, settings, action) {
+        this.canvas = canvas;
+        this.settings = settings;
+        this.keys = new Set();
+        this.pad = document.getElementById('joystick');
+        this.reset();
+        canvas.addEventListener('pointerdown', event => {
+            if (!this.enabled || this.pointer !== null || event.pointerType === 'mouse') return;
+            this.pointer = event.pointerId;
+            canvas.setPointerCapture(this.pointer);
+            this.anchor = { x: event.clientX, y: event.clientY };
+            this.pad.style.left = this.anchor.x + 'px';
+            this.pad.style.top = this.anchor.y + 'px';
+            this.pad.hidden = false;
+            this.moveStick(event);
+        });
+        canvas.addEventListener('pointermove', event => {
+            if (!this.enabled || this.keys.size) return;
+            if (event.pointerType === 'mouse') {
+                this.target = { x: event.clientX - innerWidth / 2, y: event.clientY - innerHeight / 2 };
+            } else if (this.pointer === event.pointerId) this.moveStick(event);
+        });
+        for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+            canvas.addEventListener(name, event => {
+                if (event.pointerId !== this.pointer) return;
+                this.pointer = null;
+                this.pad.hidden = true;
+                if (!this.keys.size && (!settings.continuity || name === 'pointercancel')) this.stop();
+            });
+        }
+        canvas.addEventListener('pointerleave', event => {
+            if (event.pointerType === 'mouse' && !this.keys.size && !settings.continuity) this.stop();
+        });
+        window.addEventListener('blur', () => this.reset());
+        for (const name of ['keydown', 'keyup']) {
+            window.addEventListener(name, event => {
+                if (!this.enabled || event.altKey || event.metaKey || event.ctrlKey) return;
+                if (['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'].includes(event.code)) {
+                    event.preventDefault();
+                    if (event.type === 'keydown') this.keys.add(event.code);
+                    else this.keys.delete(event.code);
+                    this.target = {
+                        x: (this.keys.has('ArrowRight') - this.keys.has('ArrowLeft')) * 240,
+                        y: (this.keys.has('ArrowDown') - this.keys.has('ArrowUp')) * 240
+                    };
+                } else if (event.type === 'keydown' && (event.code === 'KeyW' || event.code === 'Space')) {
+                    if (event.code === 'Space' && event.target.tagName === 'BUTTON') return;
+                    event.preventDefault();
+                    if (!event.repeat) action(event.code === 'KeyW' ? '1' : '2');
+                }
+            });
+        }
+        for (const [id, code] of [['feed', '1'], ['split', '2']]) {
+            document.getElementById(id).onclick = () => {
+                if (this.enabled) action(code);
+                canvas.focus({ preventScroll: true });
+            };
         }
     }
 
-    gameInput(mouse) {
-    	if (!this.directionLock) {
-    		this.parent.target.x = mouse.clientX - this.width / 2;
-    		this.parent.target.y = mouse.clientY - this.height / 2;
-            global.target = this.parent.target;
-    	}
+    moveStick(event) {
+        const dx = event.clientX - this.anchor.x, dy = event.clientY - this.anchor.y;
+        const scale = 30 / Math.max(30, Math.hypot(dx, dy));
+        this.pad.firstElementChild.style.transform = 'translate(' + dx * scale + 'px,' + dy * scale + 'px)';
+        this.target = { x: dx * scale * 6, y: dy * scale * 6 };
     }
 
-    touchInput(touch) {
-        touch.preventDefault();
-        touch.stopPropagation();
-    	if (!this.directionLock) {
-    		this.parent.target.x = touch.touches[0].clientX - this.width / 2;
-    		this.parent.target.y = touch.touches[0].clientY - this.height / 2;
-            global.target = this.parent.target;
-    	}
-    }
+    stop() { this.target = { x: 0, y: 0 }; }
 
-    // Chat command callback functions.
-    keyInput(event) {
-    	var key = event.which || event.keyCode;
-    	if (key === global.KEY_FIREFOOD && this.parent.reenviar) {
-            this.parent.socket.emit('1');
-            this.parent.reenviar = false;
-        }
-        else if (key === global.KEY_SPLIT && this.parent.reenviar) {
-            document.getElementById('split_cell').play();
-            this.parent.socket.emit('2');
-            this.parent.reenviar = false;
-        }
-        else if (key === global.KEY_CHAT) {
-            document.getElementById('chatInput').focus();
-        }
+    reset() {
+        this.keys.clear();
+        this.pointer = null;
+        this.pad.hidden = true;
+        this.stop();
     }
 }
-export default Canvas;
- 

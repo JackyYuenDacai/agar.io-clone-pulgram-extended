@@ -1,8 +1,6 @@
-import util from '../lib/util.js'; 
+import util from '../lib/util.js';
 import gameLogic from '../game-logic.js';
- 
-const SAT = window.SAT;
-const sat = SAT
+
 class MassFood {
 
     constructor(playerFiring, cellIndex, mass) {
@@ -10,10 +8,10 @@ class MassFood {
         this.num = cellIndex;
         this.mass = mass;
         this.hue = playerFiring.hue;
-        this.direction = new sat.Vector(
-            playerFiring.x - playerFiring.cells[cellIndex].x + playerFiring.target.x,
-            playerFiring.y - playerFiring.cells[cellIndex].y + playerFiring.target.y
-        ).normalize()
+        const dx = playerFiring.x - playerFiring.cells[cellIndex].x + playerFiring.target.x;
+        const dy = playerFiring.y - playerFiring.cells[cellIndex].y + playerFiring.target.y;
+        const length = Math.hypot(dx, dy) || 1;
+        this.direction = { x: dx / length, y: dy / length };
         this.x = playerFiring.cells[cellIndex].x;
         this.y = playerFiring.cells[cellIndex].y;
         this.radius = util.massToRadius(mass);

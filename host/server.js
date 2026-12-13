@@ -1,393 +1,235 @@
- 
- const SAT = window.SAT ;
-import gameLogic from './game-logic.js';
 import config from '../config.js';
-import util from './lib/util.js'; 
-import PulgramSocket from '../js/pulgram-socket.js';
-
+import util from './lib/util.js';
 import { getPosition } from './lib/entityUtils.js';
- 
 import mapUtils from './map/map.js';
-let map = new mapUtils.Map(config);
 
-let sockets = {};
-let spectators = [];
 const INIT_MASS_LOG = util.mathLog(config.defaultPlayerMass, config.slowBase);
+const validId = id => typeof id === 'string' && id.length > 0 && id.length <= 128;
+const dimension = (n, limit) => Number.isFinite(n) && n > 0 ? Math.min(n, limit) : limit / 4;
+let host;
 
-let leaderboard = [];
-let leaderboardChanged = false;
+function resize(player, size) {
+    player.screenWidth = dimension(size.screenWidth, config.gameWidth);
+    player.screenHeight = dimension(size.screenHeight, config.gameHeight);
+}
 
-const Vector = SAT.Vector;
+function startHostLogic(socket) {
+    if (host?.socket === socket) return host.map;
+    stopHostLogic();
 
-let playerLists = {};
-// Add player to playerLists
-function addPlayerToList(playerId, playerData) {
-    if (!playerId) {
-        console.error('[ERROR] Attempted to add player with invalid ID');
-        return false;
+    const map = new mapUtils.Map(config);
+    // Keep one real Player per client. Copying instances with object spread
+    // discarded their methods on the second respawn.
+    const clients = new Map();
+    const listeners = new Map();
+    function on(event, fn) {
+        listeners.set(event, fn);
+        socket.on(event, fn);
     }
-    
-    // Store player data with ID as key
-    playerLists[playerId] = playerData || {
-        id: playerId,
-        lastSeen: Date.now(),
-        connected: true
-    };
-    
-    console.log(`[INFO] Player ${playerId} added to player list`);
-    console.log(`[INFO] Total players in list: ${Object.keys(playerLists).length}`);
-    return true;
-}
-
-// Remove player from playerLists
-function removePlayerFromList(playerId) {
-    if (!playerId || !playerLists[playerId]) {
-        console.warn(`[WARN] Attempted to remove non-existent player: ${playerId}`);
-        return false;
+    function leave(id) {
+        map.players.removePlayerByID(id);
+        clients.delete(id);
     }
-    
-    // Delete the player entry
-    delete playerLists[playerId];
-    
-    console.log(`[INFO] Player ${playerId} removed from player list`);
-    console.log(`[INFO] Total players in list: ${Object.keys(playerLists).length}`);
-    return true;
-}
-
-// Update player data in playerLists
-function updatePlayerInList(playerId, updates) {
-    if (!playerId || !playerLists[playerId]) {
-        console.warn(`[WARN] Attempted to update non-existent player: ${playerId}`);
-        return false;
+    function active(id) {
+        const client = clients.get(id);
+        if (client?.joined && !client.spectator) return client.player;
     }
-    
-    // Update with new data
-    playerLists[playerId] = {
-        ...playerLists[playerId],
-        ...updates,
-        lastUpdated: Date.now()
-    };
-    
-    return true;
-}
 
-// Get player from list
-function getPlayerFromList(playerId) {
-    return playerLists[playerId];
-}
-
-// Check if player is in list
-function isPlayerInList(playerId) {
-    return !!playerLists[playerId];
-}
-
-let gameIntervals = {
-  tickGame: null,
-  gameloop: null,
-  sendUpdates: null
-};
-
-function startHostLogic(socket){
-    console.log('Starting host logic...');
-    socket.on('connection', (data) => {
-        console.log('User has connected: ', data.type);
-        switch (data.type) {
-            case 'player':
-                console.log('Adding player with ID: ', data.playerId);
-                addPlayerToList(data.playerId,new mapUtils.playerUtils.Player(data.playerId));
-                break;
-            default:
-                console.log('Unknown user type, not doing anything.');
-        }
-    });
-
-    socket.on('gotit', function (clientPlayerData) {
-        // Make sure we have the player ID from the message
-        var currentPlayer = getPlayerFromList(clientPlayerData.id);
-        const playerId =  clientPlayerData.id;
-        console.log('[INFO] Player ' + clientPlayerData.name + ' connecting!');
-        currentPlayer.init(generateSpawnpoint(), config.defaultPlayerMass);
-
-        if (map.players.findIndexByID(playerId) > -1) {
-            console.log('[INFO] Player ID is already connected, kicking.');
-            socket.broadcast('kick', { playerId: playerId, reason: 'Already connected' });
-        } else if (!util.validNick(clientPlayerData.name)) {
-            socket.broadcast('kick', { playerId: playerId, reason: 'Invalid username' });
-        } else {
-            console.log('[INFO] Player ' + clientPlayerData.name + ' connected!');
-
-            const sanitizedName = clientPlayerData.name.replace(/(<([^>]+)>)/ig, '');
-            clientPlayerData.name = sanitizedName;
-
-            currentPlayer.clientProvidedData(clientPlayerData);
-            updatePlayerInList(playerId, currentPlayer);
-            map.players.pushNew(currentPlayer);
-            
-            console.log('Total players: ' + map.players.data.length);
-        }
-    });
-
-    // Update the respawn handler to work with player IDs
-    socket.on('respawn', (data) => {
-        const playerId =  data.playerId;
-        if (!playerId) return;
-      
-        const currentPlayer = getPlayerFromList(playerId);
-        
-        map.players.removePlayerByID(playerId);
-        // Send welcome message to the specific player
-        socket.emit('welcome', {
-            player: currentPlayer,
-            width: config.gameWidth,
-            height: config.gameHeight,
-            to: playerId // Target specific player
+    on('connection', data => {
+        if (!validId(data?.playerId) || !['player', 'spectator'].includes(data.type)) return;
+        const id = data.playerId;
+        leave(id);
+        clients.set(id, {
+            spectator: data.type === 'spectator', joined: false,
+            player: new mapUtils.playerUtils.Player(id)
         });
-        
- 
-        console.log('[INFO] User with ID ' + playerId + ' has respawned');
     });
-
-    socket.on('pingcheck', () => {
-        socket.broadcast('pongcheck');
-    });
-
-    socket.on('windowResized', (data) => {
-
-        const playerId =    data.playerId;
-        const target =      data.target 
-        var currentPlayer = getPlayerFromList(playerId);
- 
- 
-        currentPlayer.screenWidth = target.screenWidth;
-        currentPlayer.screenHeight = target.screenHeight;
-        updatePlayerInList(playerId, currentPlayer);
-    });
- 
-
-
-
-    socket.on('0', (data) => {
-        // Extract player ID from the message to identify which player sent it
-        const playerId =    data.playerId;
-        const target =      data.target 
-        
-        // Find the player by ID
-        const playerIndex = map.players.findIndexByID(playerId);
-        if (playerIndex === -1) {
-            console.warn('[WARN] Player with ID ' + playerId + ' not found for heartbeat update.');
-            return; // Player not found
+    on('respawn', data => {
+        const client = clients.get(data?.playerId);
+        if (!client) return;
+        const { player, spectator } = client;
+        map.players.removePlayerByID(player.id);
+        client.joined = false;
+        const position = spectator ? { x: config.gameWidth / 2, y: config.gameHeight / 2 }
+            : getPosition(config.newPlayerInitialPosition === 'farthest', util.massToRadius(config.defaultPlayerMass),
+                map.players.data.flatMap(p => p.cells));
+        player.init(position, config.defaultPlayerMass);
+        if (spectator) {
+            player.cells = [];
+            player.massTotal = 0;
         }
-        
-        const currentPlayer = map.players.data[playerIndex];
-        currentPlayer.lastHeartbeat = new Date().getTime();
-        
-        if (target.x !== currentPlayer.x || target.y !== currentPlayer.y) {
-            currentPlayer.target = target;
+        socket.emit('welcome', {
+            to: player.id, width: config.gameWidth, height: config.gameHeight,
+            player: { id: player.id, x: player.x, y: player.y, hue: player.hue }
+        }, player.id);
+    });
+    on('gotit', data => {
+        const client = clients.get(data?.id);
+        if (!client || client.joined || !client.player.cells) return;
+        const { player, spectator } = client;
+        if (!util.validNick(data.name)) {
+            leave(player.id);
+            socket.emit('kick', { playerId: player.id, reason: 'Invalid username' }, player.id);
+            return;
+        }
+        player.name = data.name;
+        player.setLastHeartbeat();
+        resize(player, data);
+        client.joined = true;
+        if (!spectator) map.players.pushNew(player);
+        sendLeaderboard(socket, map);
+    });
+    on('windowResized', data => {
+        const player = active(data?.playerId);
+        if (player && data.target) resize(player, data.target);
+    });
+    on('leave', data => {
+        if (clients.has(data?.playerId)) {
+            leave(data.playerId);
+            sendLeaderboard(socket, map);
         }
     });
-
-    socket.on('1', function (data) {
-        // Fire food.
-        const playerId = data.playerId;
-        const playerIndex = map.players.findIndexByID(playerId);
-        if (playerIndex === -1) return; // Player not found
-        
-        const currentPlayer = map.players.data[playerIndex];
-        const minCellMass = config.defaultPlayerMass + config.fireFood;
-        
-        for (let i = 0; i < currentPlayer.cells.length; i++) {
-            if (currentPlayer.cells[i].mass >= minCellMass) {
-                currentPlayer.changeCellMass(i, -config.fireFood);
-                map.massFood.addNew(currentPlayer, i, config.fireFood);
+    on('pingcheck', () => socket.emit('pongcheck'));
+    on('0', data => {
+        const client = clients.get(data?.playerId);
+        if (!client?.joined) return;
+        const { player } = client;
+        player.setLastHeartbeat();
+        if (client.spectator) return;
+        const { x, y } = data.target || {};
+        if (Number.isFinite(x) && Number.isFinite(y)) player.target = { x, y };
+    });
+    on('1', data => {
+        const player = active(data?.playerId);
+        if (!player) return;
+        player.cells.forEach((cell, i) => {
+            if (cell.mass >= config.defaultPlayerMass + config.fireFood) {
+                player.changeCellMass(i, -config.fireFood);
+                map.massFood.addNew(player, i, config.fireFood);
             }
-        }
+        });
     });
+    on('2', data => active(data?.playerId)?.userSplit(config.limitSplit, config.defaultPlayerMass));
 
-    socket.on('2', (data) => {
-        const playerId =  data.playerId;
-        const playerIndex = map.players.findIndexByID(playerId);
-        if (playerIndex === -1) return; // Player not found
-        
-        const currentPlayer = map.players.data[playerIndex];
-        currentPlayer.userSplit(config.limitSplit, config.defaultPlayerMass);
-    });
-    // Start all intervals and store their IDs
-
-    gameIntervals.gameloop = setInterval(gameloop, 1000);
-    gameIntervals.tickGame = setInterval(() => tickGame(socket), 1000 / 120);
-    gameIntervals.sendUpdates = setInterval(() => sendUpdates(socket), 1000 / config.networkUpdateFactor);
-}
-function stopHostLogic(socket) {
-  socket.off('connection');
-  
-  // Clear all intervals
-  clearInterval(gameIntervals.tickGame);
-  clearInterval(gameIntervals.gameloop);
-  clearInterval(gameIntervals.sendUpdates);
-  
-  // Reset interval IDs
-  gameIntervals.tickGame = null;
-  gameIntervals.gameloop = null;
-  gameIntervals.sendUpdates = null;
-}
-function generateSpawnpoint() {
-    let radius = util.massToRadius(config.defaultPlayerMass);
-    return getPosition(config.newPlayerInitialPosition === 'farthest', radius, map.players.data)
-}
-
-
-const addPlayer = (socket,playerId) => {
-
-
-
-}
-
- 
-
-const tickPlayer = (socket,currentPlayer) => {
-    if (currentPlayer.lastHeartbeat < new Date().getTime() - config.maxHeartbeatInterval) {
-        socket.broadcast('kick', { playerId : currentPlayer.id , reason : 'Last heartbeat received over ' + config.maxHeartbeatInterval + ' ago.'});
-        map.players.removePlayerByID(currentPlayer.id);
-    }
-
-    currentPlayer.move(config.slowBase, config.gameWidth, config.gameHeight, INIT_MASS_LOG);
-
-    const isEntityInsideCircle = (point, circle) => {
-        return SAT.pointInCircle(new Vector(point.x, point.y), circle);
-    };
-
-    const canEatMass = (cell, cellCircle, cellIndex, mass) => {
-        if (isEntityInsideCircle(mass, cellCircle)) {
-            if (mass.id === currentPlayer.id && mass.speed > 0 && cellIndex === mass.num)
-                return false;
-            if (cell.mass > mass.mass * 1.1)
-                return true;
+    function maintain() {
+        const cutoff = Date.now() - config.maxHeartbeatInterval;
+        for (const [id, client] of clients) {
+            if (client.player.lastHeartbeat >= cutoff) continue;
+            leave(id);
+            if (client.joined) socket.emit('kick', { playerId: id, reason: 'Connection timed out' }, id);
         }
-
-        return false;
-    };
-
-    const canEatVirus = (cell, cellCircle, virus) => {
-        return virus.mass < cell.mass && isEntityInsideCircle(virus, cellCircle)
-    }
-
-    const cellsToSplit = [];
-    for (let cellIndex = 0; cellIndex < currentPlayer.cells.length; cellIndex++) {
-        const currentCell = currentPlayer.cells[cellIndex];
-
-        const cellCircle = currentCell.toCircle();
-
-        const eatenFoodIndexes = util.getIndexes(map.food.data, food => isEntityInsideCircle(food, cellCircle));
-        const eatenMassIndexes = util.getIndexes(map.massFood.data, mass => canEatMass(currentCell, cellCircle, cellIndex, mass));
-        const eatenVirusIndexes = util.getIndexes(map.viruses.data, virus => canEatVirus(currentCell, cellCircle, virus));
-
-        if (eatenVirusIndexes.length > 0) {
-            cellsToSplit.push(cellIndex);
-            map.viruses.delete(eatenVirusIndexes)
-        }
-
-        let massGained = eatenMassIndexes.reduce((acc, index) => acc + map.massFood.data[index].mass, 0);
-
-        map.food.delete(eatenFoodIndexes);
-        map.massFood.remove(eatenMassIndexes);
-        massGained += (eatenFoodIndexes.length * config.foodMass);
-        currentPlayer.changeCellMass(cellIndex, massGained);
-    }
-    currentPlayer.virusSplit(cellsToSplit, config.limitSplit, config.defaultPlayerMass);
-};
-
-const tickGame = (socket) => {
-    map.players.data.forEach(player => tickPlayer(socket, player));
-    map.massFood.move(config.gameWidth, config.gameHeight);
-
-    map.players.handleCollisions(function (gotEaten, eater) {
-        const cellGotEaten = map.players.getCell(gotEaten.playerIndex, gotEaten.cellIndex);
-
-        map.players.data[eater.playerIndex].changeCellMass(eater.cellIndex, cellGotEaten.mass);
-
-        const playerDied = map.players.removeCell(gotEaten.playerIndex, gotEaten.cellIndex);
-        if (playerDied) {
-            let playerGotEaten = map.players.data[gotEaten.playerIndex];
-            //io.emit('playerDied', { name: playerGotEaten.name }); //TODO: on client it is `playerEatenName` instead of `name`
-            socket.emit('RIP',playerGotEaten.id);
-            map.players.removePlayerByIndex(gotEaten.playerIndex);
-        }
-    });
-
-};
-
-const calculateLeaderboard = () => {
-    const topPlayers = map.players.getTopPlayers();
-
-    if (leaderboard.length !== topPlayers.length) {
-        leaderboard = topPlayers;
-        leaderboardChanged = true;
-    } else {
-        for (let i = 0; i < leaderboard.length; i++) {
-            if (leaderboard[i].id !== topPlayers[i].id) {
-                leaderboard = topPlayers;
-                leaderboardChanged = true;
-                break;
-            }
-        }
-    }
-}
-
-const gameloop = () => {
-    if (map.players.data.length > 0) {
-        calculateLeaderboard();
         map.players.shrinkCells(config.massLossRate, config.defaultPlayerMass, config.minMassLoss);
+        map.balanceMass(config.foodMass, config.gameMass, config.maxFood, config.maxVirus);
+        if (clients.size) sendLeaderboard(socket, map);
     }
 
-    map.balanceMass(config.foodMass, config.gameMass, config.maxFood, config.maxVirus);
-};
-
-const sendUpdates = (socket) => {
-    // Create a combined data structure to hold all player data
-    let allPlayerData = {};
-    let allVisiblePlayers = {};
-    let allVisibleFood = {};
-    let allVisibleMass = {};
-    let allVisibleViruses = {};
-    
-
-    map.enumerateWhatPlayersSee(function(playerData, visiblePlayers, visibleFood, visibleMass, visibleViruses) {
-        // Store this player's view in our combined data structure
-        const playerId = playerData.id;
-        allPlayerData[playerId] = playerData;
-        allVisiblePlayers[playerId] = visiblePlayers;
-        allVisibleFood[playerId] = visibleFood;
-        allVisibleMass[playerId] = visibleMass;
-        allVisibleViruses[playerId] = visibleViruses;
-    });
-
-    
-    // Send a single combined update to all players
-    socket.emit('serverTellPlayerMove', {
-        pd: allPlayerData,
-        vp: allVisiblePlayers,
-        vf: allVisibleFood,
-        vm: allVisibleMass,
-        vv: allVisibleViruses
-    });
-    
-    // Send leaderboard if it changed
-    if (leaderboardChanged) {
-        sendLeaderboard(socket);
+    function tick() {
+        for (const player of map.players.data) tickPlayer(map, player);
+        map.massFood.move(config.gameWidth, config.gameHeight);
+        const deaths = [];
+        map.players.handleCollisions((victim, eater) => {
+            const cell = map.players.getCell(victim.playerIndex, victim.cellIndex);
+            map.players.data[eater.playerIndex].changeCellMass(eater.cellIndex, cell.mass);
+            if (map.players.removeCell(victim.playerIndex, victim.cellIndex)) {
+                deaths.push(map.players.data[victim.playerIndex].id);
+            }
+        });
+        // The collision traversal still needs the original player indexes.
+        for (const id of deaths) {
+            map.players.removePlayerByID(id);
+            const client = clients.get(id);
+            if (!client) continue; // Local computer player
+            client.joined = false;
+            socket.emit('RIP', { playerId: id }, id);
+        }
+        if (deaths.length) sendLeaderboard(socket, map);
     }
-    
-    leaderboardChanged = false;
-};
 
-const sendLeaderboard = (socket) => {
-    socket.emit('leaderboard', {
-        players: map.players.data.length,
-        leaderboard
-    });
+    maintain();
+    host = {
+        socket, map, listeners,
+        timers: [
+            setInterval(maintain, 1000),
+            setInterval(tick, 1000 / 120),
+            setInterval(() => sendUpdates(socket, map, clients), 1000 / config.networkUpdateFactor)
+        ]
+    };
+    return map;
 }
- 
 
-export default{
-    startHostLogic,
-    stopHostLogic,
-};
+function stopHostLogic(socket) {
+    if (!host || (socket && socket !== host.socket)) return;
+    for (const timer of host.timers) clearInterval(timer);
+    for (const [event, fn] of host.listeners) host.socket.off(event, fn);
+    host = null;
+}
+
+function tickPlayer(map, player) {
+    player.move(config.slowBase, config.gameWidth, config.gameHeight, INIT_MASS_LOG);
+    const split = [];
+    player.cells.forEach((cell, i) => {
+        const food = util.getIndexes(map.food.data, item => cell.contains(item));
+        const ejected = util.getIndexes(map.massFood.data, item =>
+            !(item.id === player.id && item.speed > 0 && item.num === i) &&
+            cell.mass > item.mass * 1.1 && cell.contains(item));
+        const viruses = util.getIndexes(map.viruses.data, item => item.mass < cell.mass && cell.contains(item));
+        if (viruses.length) {
+            split.push(i);
+            map.viruses.delete(viruses);
+        }
+        const gain = ejected.reduce((sum, index) => sum + map.massFood.data[index].mass, food.length * config.foodMass);
+        map.food.delete(food);
+        map.massFood.remove(ejected);
+        if (gain) player.changeCellMass(i, gain);
+    });
+    player.virusSplit(split, config.limitSplit, config.defaultPlayerMass);
+}
+
+function sendLeaderboard(socket, map) {
+    socket.emit('leaderboard', { players: map.players.data.length, leaderboard: map.players.getTopPlayers() });
+}
+
+// The client paints these entities directly. Keep internal IDs, vectors and
+// other simulation data out of the 15 updates sent through chat each second.
+const marker = ({ x, y, radius, hue }) => ({
+    x: Math.round(x), y: Math.round(y), radius: Math.round(radius), hue
+});
+const visibleVirus = item => ({
+    ...marker(item), stroke: item.stroke, fill: item.fill, strokeWidth: item.strokeWidth
+});
+const visiblePlayer = ({ id, name, x, y, cells, hue, massTotal }) => ({
+    id, name, x, y, hue, massTotal: Math.round(massTotal),
+    cells: cells.map(({ x, y, radius, mass }) => ({ x, y, radius, mass }))
+});
+
+function sendUpdates(socket, map, clients) {
+    const viewers = [], spectators = [];
+    for (const { joined, player, spectator } of clients.values()) {
+        if (joined) (spectator ? spectators : viewers).push(player);
+    }
+    if (viewers.length) {
+        const update = { pd: {}, vp: {}, vf: {}, vm: {}, vv: {} };
+        map.enumerateWhatPlayersSee((player, players, food, mass, viruses) => {
+            const id = player.id;
+            update.pd[id] = visiblePlayer(player);
+            update.vp[id] = players.map(visiblePlayer);
+            update.vf[id] = food.map(marker);
+            update.vm[id] = mass.map(marker);
+            update.vv[id] = viruses.map(visibleVirus);
+        }, viewers);
+        socket.emit('serverTellPlayerMove', update);
+    }
+    for (const player of spectators) {
+        const { id, x, y } = player;
+        // Only small, representative food markers are useful at spectator zoom.
+        const stride = id === 'local' ? 1 : Math.max(1, Math.ceil(map.food.data.length / 64));
+        const food = map.food.data.filter((_, i) => i % stride === 0);
+        socket.emit('serverTellPlayerMove', {
+            pd: { [id]: { id, x, y, cells: [], massTotal: 0 } },
+            vp: { [id]: map.players.data.map(visiblePlayer) }, vf: { [id]: food.map(marker) },
+            vm: { [id]: map.massFood.data.map(marker) }, vv: { [id]: map.viruses.data.map(visibleVirus) }
+        }, id);
+    }
+}
+
+export default { startHostLogic, stopHostLogic };

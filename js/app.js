@@ -1,419 +1,216 @@
+import Controls from './canvas.js';
+import Arena from './render.js';
+import PulgramSocket, { LocalSocket } from './pulgram-socket.js';
+import { loadSettings } from './global.js';
+import Host from '../host/server.js';
+import { practicePlayers } from '../host/practice.js';
+import util from '../host/lib/util.js';
+import config from '../config.js';
 
-import Canvas from './canvas.js'; 
-import  render from './render.js';
-import PulgramSocket from './pulgram-socket.js';
-import  global from './global.js';
-import HostLogic from '../host/server.js';
-var playerNameInput = document.getElementById('playerNameInput');
-var socket;
+const $ = id => document.getElementById(id);
+const settings = loadSettings();
+const controls = new Controls($('cvs'), settings, action);
+let session = null, online = false;
 
-var debug = function (args) {
-    if (console && console.log) {
-        console.log(args);
+function mode(chat) {
+    online = chat;
+    $('together').setAttribute('aria-pressed', String(chat));
+    $('practice').setAttribute('aria-pressed', String(!chat));
+    $('modeHint').textContent = chat ? 'Open the game in the same chat to play together' : 'Practice against computer players';
+}
+function enableChat() {
+    if (!window.AndroidBridge || !window.pulgram || session) return;
+    try {
+        if (pulgram.isStandaloneMode() || !pulgram.getUserId()) return;
+        document.querySelector('.modes').hidden = false;
+        mode(true);
+    } catch { /* Practice is available even if the bridge is still loading. */ }
+}
+$('practice').onclick = () => mode(false);
+$('together').onclick = () => mode(true);
+document.addEventListener('pulgramready', enableChat);
+enableChat();
+
+for (const button of document.querySelectorAll('.links button')) {
+    button.onclick = () => {
+        const panel = $(button.getAttribute('aria-controls'));
+        const open = panel.hidden;
+        for (const link of document.querySelectorAll('.links button')) {
+            const active = open && button === link;
+            $(link.getAttribute('aria-controls')).hidden = !active;
+            link.setAttribute('aria-expanded', String(active));
+            link.textContent = active ? 'Back' : link.dataset.label;
+        }
+        $('playOptions').hidden = open;
+    };
+    button.dataset.label = button.textContent;
+}
+
+function sound(id) {
+    if (!settings.sound) return;
+    $(id).currentTime = 0;
+    $(id).play().catch(() => {});
+}
+
+function notice(message, duration = 0) {
+    clearTimeout(session?.noticeTimer);
+    $('notice').hidden = !message;
+    $('notice').textContent = message;
+    if (duration) session.noticeTimer = setTimeout(() => { $('notice').hidden = true; }, duration);
+}
+
+function finish(message = '') {
+    const current = session;
+    if (!current) return;
+    session = null;
+    controls.enabled = false;
+    controls.reset();
+    clearTimeout(current.noticeTimer);
+    clearTimeout(current.joinTimer);
+    clearInterval(current.botTimer);
+    cancelAnimationFrame(current.frame);
+    const { socket } = current;
+    Host.stopHostLogic(socket);
+    try { socket.emit('leave', { playerId: socket.id }); } catch { /* offline */ }
+    try { socket.disconnect(); } catch { /* bridge closed */ }
+    $('gameAreaWrapper').hidden = true;
+    $('startMenuWrapper').hidden = false;
+    $('result').textContent = message;
+    $('result').hidden = !message;
+}
+
+function action(code) {
+    if (!session?.ready || session.spectator) return;
+    const split = code === '2';
+    const required = split ? config.defaultPlayerMass * 2 : config.defaultPlayerMass + config.fireFood;
+    if (session.maxCell < required) return notice('Grow a cell to ' + required + ' mass first', 1300);
+    if (split && session.count >= config.limitSplit) return notice('Cell limit reached', 1300);
+    session.socket.emit(code, { playerId: session.socket.id });
+    if (split) sound('split_cell');
+}
+
+function rankings(data) {
+    if (!session || !Array.isArray(data?.leaderboard)) return;
+    const leaders = data.leaderboard.slice(0, 4).filter(Boolean).map(entry => {
+        const row = document.createElement('li');
+        row.textContent = String(entry.name || 'Guest').slice(0, 14);
+        if (Number.isFinite(entry.mass)) row.textContent += ' · ' + Math.round(entry.mass);
+        row.classList.toggle('me', entry.id === session.socket.id);
+        return row;
+    });
+    $('ranking').hidden = !leaders.length;
+    $('status').replaceChildren(...leaders);
+}
+
+function begin(spectator) {
+    if (session) return;
+    const name = $('playerNameInput').value.trim().replace(/ +/g, ' ') || 'Guest';
+    if (!spectator && !util.validNick(name)) {
+        $('nameError').hidden = false;
+        $('playerNameInput').focus();
+        return;
     }
-};
+    $('nameError').hidden = true;
+    $('startMenuWrapper').hidden = true;
+    $('gameAreaWrapper').hidden = false;
+    $('mobile').hidden = $('score').hidden = spectator;
+    $('ranking').hidden = true;
+    $('mass').textContent = '–';
+    $('cvs').focus({ preventScroll: true });
+    const socket = online ? new PulgramSocket('AgarOpen') : new LocalSocket('AgarOpen');
+    const playerId = socket.id;
+    const current = session = { socket, spectator, ready: false, maxCell: 0, count: 0, best: 0 };
+    if (!spectator) sound('spawn_cell');
+    notice(online ? 'Connecting to chat…' : 'Opening arena…');
 
-if (/Android|webOS|iPhone|iPad|iPod|BlackBerry/i.test(navigator.userAgent)) {
-    global.mobile = true;
-}
+    socket.on('host_changed', ({ isMe }) => {
+        if (session !== current) return;
+        clearInterval(current.botTimer);
+        Host.stopHostLogic(socket);
+        current.ready = false;
+        // A different host starts a new arena, even when we have already joined once.
+        clearTimeout(current.joinTimer);
+        current.joinTimer = setTimeout(() => finish('Could not join the new arena.'), 12000);
+        controls.enabled = false;
+        controls.reset();
+        current.arena = new Arena($('cvs'), settings);
+        if (isMe) {
+            const map = Host.startHostLogic(socket);
+            if (!online) current.botTimer = practicePlayers(map);
+        }
+        current.sent = 0;
+        current.updated = performance.now();
+        socket.emit('connection', { type: spectator ? 'spectator' : 'player', playerName: name, playerId });
+        socket.emit('respawn', { playerId });
+    });
+    socket.on('welcome', data => {
+        if (session !== current || data?.to !== playerId || !current.arena || current.ready) return;
+        const arena = current.arena;
+        arena.width = data.width || config.gameWidth;
+        arena.height = data.height || config.gameHeight;
+        current.ready = true;
+        controls.enabled = !spectator;
+        socket.emit('gotit', {
+            id: playerId, name: spectator ? 'Guest' : name, ...arena.resize(spectator), target: controls.target
+        });
+        notice(spectator ? 'Spectating' : matchMedia('(pointer: coarse)').matches ? 'Drag anywhere to steer' : 'Move your mouse or use the arrow keys', 2200);
+    });
+    socket.on('serverTellPlayerMove', data => {
+        if (session !== current || !current.ready || !current.arena.update(data, playerId)) return;
+        clearTimeout(current.joinTimer);
+        current.updated = performance.now();
+        if (spectator) return;
+        const me = current.arena.me;
+        if (!Array.isArray(me.cells) || !Number.isFinite(me.massTotal)) return;
+        current.maxCell = Math.max(0, ...me.cells.map(cell => cell.mass));
+        current.count = me.cells.length;
+        current.best = Math.max(current.best, Math.round(me.massTotal));
+        $('mass').textContent = Math.round(me.massTotal);
+        $('split').setAttribute('aria-disabled', String(current.maxCell < 2 * config.defaultPlayerMass || current.count >= config.limitSplit));
+        $('feed').setAttribute('aria-disabled', String(current.maxCell < config.defaultPlayerMass + config.fireFood));
+    });
+    socket.on('leaderboard', rankings);
+    socket.on('RIP', data => {
+        if ((data?.playerId || data) === playerId) finish('Round over · Peak mass ' + current.best);
+    });
+    socket.on('kick', data => {
+        if (data?.playerId === playerId) finish(data.reason || 'Match ended');
+    });
+    socket.on('connect_error', () => finish('Could not connect. Try practice or rejoin the chat.'));
+    current.joinTimer = setTimeout(() => finish('No arena response. Try again.'), 12000);
 
-function startGame(type) {
-    global.playerName = playerNameInput.value.replace(/(<([^>]+)>)/ig, '').substring(0, 25);
-    global.playerType = type;
-
-    global.screen.width = window.innerWidth;
-    global.screen.height = window.innerHeight;
-
-    document.getElementById('startMenuWrapper').style.maxHeight = '0px';
-    document.getElementById('gameAreaWrapper').style.opacity = 1;
-    if (!socket) {
-        socket = new PulgramSocket('AgarOpen');
-        setupSocket(socket,type);
+    function draw(time) {
+        if (session !== current) return;
+        current.frame = requestAnimationFrame(draw);
+        current.arena?.draw(time);
+        if (!current.ready) return;
+        if (time - current.updated > 12000) return finish('Match connection lost. Please rejoin.');
+        const { x, y } = controls.target;
+        const changed = x !== current.x || y !== current.y;
+        if (time - current.sent >= (changed ? (online ? 80 : 16) : 1000)) {
+            current.sent = time;
+            current.x = x;
+            current.y = y;
+            socket.emit('0', { playerId, target: { x, y } });
+        }
     }
-    if (!global.animLoopHandle)
-        animloop();
-    socket.emit('respawn',{
-        playerId: pulgram.getUserId(),
-    });
-    window.canvas.socket = socket;
-    global.socket = socket;
+    current.frame = requestAnimationFrame(draw);
+    try { socket.connect(); } catch { finish('Pulgram is unavailable. Try practice.'); }
 }
 
-// Checks if the nick chosen contains valid alphanumeric characters (and underscores).
-function validNick() {
-    var regex = /^\w*$/;
-    debug('Regex Test', regex.exec(playerNameInput.value));
-    return regex.exec(playerNameInput.value) !== null;
-}
-
-window.onload = function () {
-
-    var btn = document.getElementById('startButton'),
-        btnS = document.getElementById('spectateButton'),
-        nickErrorText = document.querySelector('#startMenu .input-error');
-
-    btnS.onclick = function () {
-        startGame('spectator');
-    };
-
-    btn.onclick = function () {
-
-        // Checks if the nick is valid.
-        if (validNick()) {
-            nickErrorText.style.opacity = 0;
-            startGame('player');
-        } else {
-            nickErrorText.style.opacity = 1;
-        }
-    };
-
-    var settingsMenu = document.getElementById('settingsButton');
-    var settings = document.getElementById('settings');
-
-    settingsMenu.onclick = function () {
-        if (settings.style.maxHeight == '300px') {
-            settings.style.maxHeight = '0px';
-        } else {
-            settings.style.maxHeight = '300px';
-        }
-    };
-
-    playerNameInput.addEventListener('keypress', function (e) {
-        var key = e.which || e.keyCode;
-
-        if (key === global.KEY_ENTER) {
-            if (validNick()) {
-                nickErrorText.style.opacity = 0;
-                startGame('player');
-            } else {
-                nickErrorText.style.opacity = 1;
-            }
-        }
+$('startMenu').onsubmit = event => {
+    event.preventDefault();
+    if (!$('playOptions').hidden) begin(false);
+};
+$('playerNameInput').oninput = () => { $('nameError').hidden = true; };
+$('spectateButton').onclick = () => begin(true);
+$('exit').onclick = () => finish();
+window.addEventListener('keydown', e => { if (e.key === 'Escape') finish(); });
+window.addEventListener('pagehide', () => finish());
+window.addEventListener('resize', () => {
+    if (!session?.ready) return;
+    controls.reset();
+    session.socket.emit('windowResized', {
+        playerId: session.socket.id, target: session.arena.resize(session.spectator)
     });
-};
-
-// TODO: Break out into GameControls.
-
-var playerConfig = {
-    border: 6,
-    textColor: '#FFFFFF',
-    textBorder: '#000000',
-    textBorderSize: 3,
-    defaultSize: 30
-};
-
-var player = {
-    id: pulgram.getUserId(),
-    x: global.screen.width / 2,
-    y: global.screen.height / 2,
-    screenWidth: global.screen.width,
-    screenHeight: global.screen.height,
-    target: { x: global.screen.width / 2, y: global.screen.height / 2 }
-};
-global.player = player;
-
-var foods = [];
-var viruses = [];
-var fireFood = [];
-var users = [];
-var leaderboard = [];
-var target = { x: player.x, y: player.y };
-global.target = target;
-
-window.canvas = new Canvas();
- 
-
-var visibleBorderSetting = document.getElementById('visBord');
-visibleBorderSetting.onchange = settings.toggleBorder;
-
-var showMassSetting = document.getElementById('showMass');
-showMassSetting.onchange = settings.toggleMass;
-
-var continuitySetting = document.getElementById('continuity');
-continuitySetting.onchange = settings.toggleContinuity;
-
-var roundFoodSetting = document.getElementById('roundFood');
-roundFoodSetting.onchange = settings.toggleRoundFood;
-
-var c = window.canvas.cv;
-var graph = c.getContext('2d');
-
-$("#feed").click(function () {
-    socket.emit('1',{
-        playerId:player.id
-    });
-    window.canvas.reenviar = false;
 });
-
-$("#split").click(function () {
-        socket.emit('2',{
-        playerId:player.id
-    });
-    window.canvas.reenviar = false;
-});
-
-function handleDisconnect() {
-    //socket.close();
-    if (!global.kicked) { // We have a more specific error message 
-        render.drawErrorMessage('Disconnected!', graph, global.screen);
-    }
-}
-
-// socket stuff.
-function setupSocket(socket,type) {
-    // Handle ping.
-    socket.on('host_changed', function(data){
-        console.log(`Host changed to ${data.hostId}, isMe: ${data.isMe}`);
-        
-        if (data.isMe) {
-            // I'm the host: initialize game state
-            global.isHost = true; 
-            HostLogic.startHostLogic(socket)
-             
-        }else{
-            HostLogic.stopHostLogic(socket)
-        }
-    });
-    socket.emit('connection',{
-        type: type,
-        playerName: global.playerName,
-        playerId: pulgram.getUserId()
-    })
-    socket.on('pongcheck', function () {
-        var latency = Date.now() - global.startPingTime;
-        console.log('Ping: ' + latency + 'ms');
-    });
-
-    // Handle error.
-    socket.on('connect_error', handleDisconnect);
-    socket.on('disconnect', handleDisconnect);
-
-    // Handle connection.
-    socket.on('welcome', function (playerSettings) {
-        if(playerSettings.to != pulgram.getUserId()) {
-            return; // Not for this player.
-        }
-        player = playerSettings.player;
-        player.id = global.player.id;
-        player.name = global.playerName;
-        player.screenWidth = global.screen.width;
-        player.screenHeight = global.screen.height;
-        player.target = window.canvas.target;
-        global.player = player;
-
-        socket.emit('gotit', player);
-        global.gameStart = true;
-
-        if (global.mobile) {
-            //document.getElementById('gameAreaWrapper').removeChild(document.getElementById('chatbox'));
-        }
-        c.focus();
-        global.game.width = playerSettings.width;
-        global.game.height = playerSettings.height;
-        resize();
-    });
-
-    socket.on('playerDied', (data) => {
-        const player = isUnnamedCell(data.playerEatenName) ? 'An unnamed cell' : data.playerEatenName;
-        //const killer = isUnnamedCell(data.playerWhoAtePlayerName) ? 'An unnamed cell' : data.playerWhoAtePlayerName;
-
-        //window.chat.addSystemLine('{GAME} - <b>' + (player) + '</b> was eaten by <b>' + (killer) + '</b>');
-        window.chat.addSystemLine('{GAME} - <b>' + (player) + '</b> was eaten');
-    });
-
-    socket.on('playerDisconnect', (data) => {
-        window.chat.addSystemLine('{GAME} - <b>' + (isUnnamedCell(data.name) ? 'An unnamed cell' : data.name) + '</b> disconnected.');
-    });
-
-    socket.on('playerJoin', (data) => {
-        window.chat.addSystemLine('{GAME} - <b>' + (isUnnamedCell(data.name) ? 'An unnamed cell' : data.name) + '</b> joined.');
-    });
-
-    socket.on('leaderboard', (data) => {
-        leaderboard = data.leaderboard;
-        var status = '<span class="title">Leaderboard</span>';
-        for (var i = 0; i < leaderboard.length; i++) {
-            status += '<br />';
-            if (leaderboard[i].id == player.id) {
-                if (leaderboard[i].name.length !== 0)
-                    status += '<span class="me">' + (i + 1) + '. ' + leaderboard[i].name + "</span>";
-                else
-                    status += '<span class="me">' + (i + 1) + ". An unnamed cell</span>";
-            } else {
-                if (leaderboard[i].name.length !== 0)
-                    status += (i + 1) + '. ' + leaderboard[i].name;
-                else
-                    status += (i + 1) + '. An unnamed cell';
-            }
-        }
-        //status += '<br />Players: ' + data.players;
-        document.getElementById('status').innerHTML = status;
-    });
-    // Handle movement.
-    socket.on('serverTellPlayerMove', function (data) {
-        var playerData = data.pd[player.id];
-        var userData = data.vp[player.id];
-        var foodsList = data.vf[player.id];
-        var massList = data.vm[player.id];
-        var virusList = data.vv[player.id];
-        if(playerData.id !== player.id) {
-            return;
-        }
-        global.gameStart = true;
-        if (global.playerType == 'player') {
-            player.x = playerData.x;
-            player.y = playerData.y;
-            player.hue = playerData.hue;
-            player.massTotal = playerData.massTotal;
-            player.cells = playerData.cells;
-        }
-        users = userData;
-        foods = foodsList;
-        viruses = virusList;
-        fireFood = massList;
-    });
-
-    // Death.
-    socket.on('RIP', function (data) {
-        if (data.playerId != player.id) {
-            return; // Not for this player.
-        }
-        global.gameStart = false;
-        render.drawErrorMessage('You died!', graph, global.screen);
-        window.setTimeout(() => {
-            document.getElementById('gameAreaWrapper').style.opacity = 0;
-            document.getElementById('startMenuWrapper').style.maxHeight = '1000px';
-            if (global.animLoopHandle) {
-                window.cancelAnimationFrame(global.animLoopHandle);
-                global.animLoopHandle = undefined;
-            }
-        }, 2500);
-    });
-
-    socket.on('kick', function (data) {
-
-        if(data.playerId != player.id) {
-            return; // Not for this player.
-        }
-        var reason = data.reason || '';
-        global.gameStart = false;
-        global.kicked = true;
-        if (reason !== '') {
-            render.drawErrorMessage('You were kicked for: ' + reason, graph, global.screen);
-        }
-        else {
-            render.drawErrorMessage('You were kicked!', graph, global.screen);
-        }
-        //socket.close();
-    });
-
-    socket.connect();
-}
-
-const isUnnamedCell = (name) => name.length < 1;
-
-const getPosition = (entity, player, screen) => {
-    return {
-        x: entity.x - player.x + screen.width / 2,
-        y: entity.y - player.y + screen.height / 2
-    }
-}
-
-window.requestAnimFrame = (function () {
-    return window.requestAnimationFrame ||
-        window.webkitRequestAnimationFrame ||
-        window.mozRequestAnimationFrame ||
-        window.msRequestAnimationFrame ||
-        function (callback) {
-            window.setTimeout(callback, 1000 / 60);
-        };
-})();
-
-window.cancelAnimFrame = (function (handle) {
-    return window.cancelAnimationFrame ||
-        window.mozCancelAnimationFrame;
-})();
-
-function animloop() {
-    global.animLoopHandle = window.requestAnimFrame(animloop);
-    gameLoop();
-}
-var lastHeartbeatTimestamp = Date.now();
-function gameLoop() {
-    if (global.gameStart) {
-        graph.fillStyle = global.backgroundColor;
-        graph.fillRect(0, 0, global.screen.width, global.screen.height);
-
-        render.drawGrid(global, player, global.screen, graph);
-        foods.forEach(food => {
-            let position = getPosition(food, player, global.screen);
-            render.drawFood(position, food, graph);
-        });
-        fireFood.forEach(fireFood => {
-            let position = getPosition(fireFood, player, global.screen);
-            render.drawFireFood(position, fireFood, playerConfig, graph);
-        });
-        viruses.forEach(virus => {
-            let position = getPosition(virus, player, global.screen);
-            render.drawVirus(position, virus, graph);
-        });
-
-
-        let borders = { // Position of the borders on the screen
-            left: global.screen.width / 2 - player.x,
-            right: global.screen.width / 2 + global.game.width - player.x,
-            top: global.screen.height / 2 - player.y,
-            bottom: global.screen.height / 2 + global.game.height - player.y
-        }
-        if (global.borderDraw) {
-            render.drawBorder(borders, graph);
-        }
-
-        var cellsToDraw = [];
-        for (var i = 0; i < users.length; i++) {
-            let color = 'hsl(' + users[i].hue + ', 100%, 50%)';
-            let borderColor = 'hsl(' + users[i].hue + ', 100%, 45%)';
-            for (var j = 0; j < users[i].cells.length; j++) {
-                cellsToDraw.push({
-                    color: color,
-                    borderColor: borderColor,
-                    mass: users[i].cells[j].mass,
-                    name: users[i].name,
-                    radius: users[i].cells[j].radius,
-                    x: users[i].cells[j].x - player.x + global.screen.width / 2,
-                    y: users[i].cells[j].y - player.y + global.screen.height / 2
-                });
-            }
-        }
-        cellsToDraw.sort(function (obj1, obj2) {
-            return obj1.mass - obj2.mass;
-        });
-        render.drawCells(cellsToDraw, playerConfig, global.toggleMassState, borders, graph);
- 
-        if(lastHeartbeatTimestamp + 500 < Date.now()) {
-            socket.emit('0', {
-                playerId: player.id,
-                target:window.canvas.target}); // playerSendTarget "Heartbeat".
-            lastHeartbeatTimestamp = Date.now();
-        }
-    }
-}
-
-window.addEventListener('resize', resize);
-
-function resize() {
-    if (!socket) return;
-
-    player.screenWidth = c.width = global.screen.width = global.playerType == 'player' ? window.innerWidth : global.game.width;
-    player.screenHeight = c.height = global.screen.height = global.playerType == 'player' ? window.innerHeight : global.game.height;
-
-    if (global.playerType == 'spectator') {
-        player.x = global.game.width / 2;
-        player.y = global.game.height / 2;
-    }
-
-    socket.emit('windowResized', { 
-        playerId: player.id,
-       target: {screenWidth: global.screen.width, screenHeight: global.screen.height }
-    });
-}

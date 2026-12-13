@@ -1,8 +1,6 @@
-
-import util from '../lib/util.js'; 
+import util from '../lib/util.js';
 import gameLogic from '../game-logic.js';
- 
-const sat = window.SAT
+
 const MIN_SPEED = 6.25;
 const SPLIT_CELL_SPEED = 20;
 const SPEED_DECREMENT = 0.5;
@@ -32,8 +30,8 @@ class Cell {
         this.radius = util.massToRadius(this.mass);
     }
 
-    toCircle() {
-        return new sat.Circle(new sat.Vector(this.x, this.y), this.radius);
+    contains(point) {
+        return (this.x - point.x) ** 2 + (this.y - point.y) ** 2 <= this.radius ** 2;
     }
 
     move(playerX, playerY, playerTarget, slowBase, initMassLog) {
@@ -72,12 +70,10 @@ class Cell {
     // 2: B ate A
     static checkWhoAteWho(cellA, cellB) {
         if (!cellA || !cellB) return 0;
-        let response = new sat.Response();
-        let colliding = sat.testCircleCircle(cellA.toCircle(), cellB.toCircle(), response);
-        if (!colliding) return 0;
-        if (response.bInA) return 1;
-        if (response.aInB) return 2;
-        return 0;
+        const difference = cellA.radius - cellB.radius;
+        const distanceSquared = (cellA.x - cellB.x) ** 2 + (cellA.y - cellB.y) ** 2;
+        if (!difference || distanceSquared > difference ** 2) return 0;
+        return difference > 0 ? 1 : 2;
     }
 }
 
@@ -97,6 +93,8 @@ class Player {
     init(position, defaultPlayerMass) {
         this.cells = [new Cell(position.x, position.y, defaultPlayerMass, MIN_SPEED)];
         this.massTotal = defaultPlayerMass;
+        this.timeToMerge = null;
+        this.setLastHeartbeat();
         this.x = position.x;
         this.y = position.y;
         this.target = {
@@ -148,7 +146,7 @@ class Player {
         let cellToSplit = this.cells[cellIndex];
         let maxAllowedPieces = Math.floor(cellToSplit.mass / defaultPlayerMass); // If we split the cell ino more pieces, they will be too small.
         let piecesToCreate = Math.min(maxAllowedPieces, maxRequestedPieces);
-        if (piecesToCreate === 0) {
+        if (piecesToCreate < 2) {
             return;
         }
         let newCellsMass = cellToSplit.mass / piecesToCreate;
@@ -172,7 +170,7 @@ class Player {
     userSplit(maxCells, defaultPlayerMass) {
         let cellsToCreate;
         if (this.cells.length > maxCells / 2) { // Not every cell can be split
-            cellsToCreate = maxCells - this.cells.length + 1;
+            cellsToCreate = maxCells - this.cells.length;
 
             this.cells.sort(function (a, b) { // Sort the cells so the biggest ones will be split
                 return b.mass - a.mass;
@@ -197,7 +195,8 @@ class Player {
             for (let cellBIndex = cellAIndex + 1; cellBIndex < this.cells.length; cellBIndex++) {
                 let cellB = this.cells[cellBIndex];
                 if (!cellB) continue;
-                let colliding = sat.testCircleCircle(cellA.toCircle(), cellB.toCircle());
+                const colliding = (cellB.x - cellA.x) ** 2 + (cellB.y - cellA.y) ** 2 <=
+                    (cellA.radius + cellB.radius) ** 2;
                 if (colliding) {
                     callback(this.cells, cellAIndex, cellBIndex);
                 }
@@ -216,19 +215,14 @@ class Player {
 
     pushAwayCollidingCells() {
         this.enumerateCollidingCells(function (cells, cellAIndex, cellBIndex) {
-            let cellA = cells[cellAIndex],
-                cellB = cells[cellBIndex],
-                vector = new sat.Vector(cellB.x - cellA.x, cellB.y - cellA.y); // vector pointing from A to B
-            vector = vector.normalize().scale(PUSHING_AWAY_SPEED, PUSHING_AWAY_SPEED);
-            if (vector.len() == 0) { // The two cells are perfectly on the top of each other
-                vector = new sat.Vector(0, 1);
-            }
-
-            cellA.x -= vector.x;
-            cellA.y -= vector.y;
-
-            cellB.x += vector.x;
-            cellB.y += vector.y;
+            const a = cells[cellAIndex], b = cells[cellBIndex];
+            const distance = Math.hypot(b.x - a.x, b.y - a.y);
+            const dx = distance ? (b.x - a.x) * PUSHING_AWAY_SPEED / distance : 0;
+            const dy = distance ? (b.y - a.y) * PUSHING_AWAY_SPEED / distance : 1;
+            a.x -= dx;
+            a.y -= dy;
+            b.x += dx;
+            b.y += dy;
         });
     }
 
@@ -256,8 +250,9 @@ class Player {
 
     // Calls `callback` if any of the two cells ate the other.
     static checkForCollisions(playerA, playerB, playerAIndex, playerBIndex, callback) {
-        for (let cellAIndex in playerA.cells) {
-            for (let cellBIndex in playerB.cells) {
+        // The callback removes the smaller cell. Descend so splice cannot skip a cell.
+        for (let cellAIndex = playerA.cells.length - 1; cellAIndex >= 0; cellAIndex--) {
+            for (let cellBIndex = playerB.cells.length - 1; cellBIndex >= 0; cellBIndex--) {
                 let cellA = playerA.cells[cellAIndex];
                 let cellB = playerB.cells[cellBIndex];
 
@@ -270,6 +265,7 @@ class Player {
                     callback(cellBData, cellAData);
                 } else if (whoAteWho == 2) {
                     callback(cellAData, cellBData);
+                    break;
                 }
             }
         }
@@ -328,15 +324,8 @@ class Player {
     }
 
     getTopPlayers() {
-        this.data.sort(function (a, b) { return b.massTotal - a.massTotal; });
-        var topPlayers = [];
-        for (var i = 0; i < Math.min(10, this.data.length); i++) {
-            topPlayers.push({
-                id: this.data[i].id,
-                name: this.data[i].name
-            });
-        }
-        return topPlayers;
+        return [...this.data].sort((a, b) => b.massTotal - a.massTotal)
+            .slice(0, 10).map(({ id, name, massTotal }) => ({ id, name, mass: Math.round(massTotal) }));
     }
 
     getTotalMass() {

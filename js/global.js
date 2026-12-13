@@ -1,31 +1,17 @@
-export default {
-    // Keys and other mathematical constants
-    KEY_ESC: 27,
-    KEY_ENTER: 13,
-    KEY_CHAT: 13,
-    KEY_FIREFOOD: 119,
-    KEY_SPLIT: 32,
-    KEY_LEFT: 37,
-    KEY_UP: 38,
-    KEY_RIGHT: 39,
-    KEY_DOWN: 40,
-    borderDraw: true,
-    mobile: true,
-    // Canvas
-    screen: {
-        width: window.innerWidth,
-        height: window.innerHeight
-    },
-    game: {
-        width: 0,
-        height: 0
-    },
-    gameStart: false,
-    disconnected: false,
-    kicked: false,
-    continuity: false,
-    startPingTime: 0,
-    toggleMassState: 0,
-    backgroundColor: '#f2fbff',
-    lineColor: '#000000',
-};
+// Settings should also work in WebViews with storage disabled.
+export function loadSettings() {
+    const settings = {};
+    for (const field of document.querySelectorAll('#settings input')) {
+        const key = 'open-agar.' + field.id;
+        try {
+            const saved = localStorage.getItem(key);
+            if (saved !== null) field.checked = saved === 'true';
+        } catch { /* use the HTML defaults */ }
+        settings[field.id] = field.checked;
+        field.onchange = () => {
+            settings[field.id] = field.checked;
+            try { localStorage.setItem(key, String(field.checked)); } catch { /* session only */ }
+        };
+    }
+    return settings;
+}
